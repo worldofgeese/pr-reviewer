@@ -363,10 +363,10 @@ impl ReviewEngine {
 
         // Check if we already posted a review for this SHA before posting in-progress comment,
         // to avoid orphaned "started reviewing" comments when the already-posted guard fires.
-        let mut in_progress_posted = false;
+        let mut in_progress_comment_id: Option<u64> = None;
         let mut head_claimed = false;
         if !dry_run {
-            let reviewer_owner = match &self.authenticated_user {
+            let owner = match &self.authenticated_user {
                 Some(login) => login.clone(),
                 None => self
                     .github
@@ -380,7 +380,7 @@ impl ReviewEngine {
                     && login_matches_bot(
                         &r.user.login,
                         self.config.defaults.bot_name.as_str(),
-                        Some(reviewer_owner.as_str()),
+                        Some(owner.as_str()),
                     )
             });
 
@@ -431,8 +431,11 @@ impl ReviewEngine {
                     login_matches_bot(
                         &r.user.login,
                         self.config.defaults.bot_name.as_str(),
-                        Some(reviewer_owner.as_str()),
-                    )
+                        Some(owner.as_str()),
+                    ) || (crate::peer::is_peer(&r.user.login, &self.config.defaults.peer_logins)
+                        && r.body
+                            .as_deref()
+                            .is_some_and(|body| body.contains(REVIEW_METADATA_MARKER)))
                 });
 
                 // Only post in-progress comment on first touch. Follow-up review cycles
@@ -451,10 +454,17 @@ impl ReviewEngine {
                         .await;
                     let durable_body = build_durable_in_progress_comment(pr_data, &in_progress);
                     match self
-                        .sync_durable_review_comment(repo_cfg, pr_data, &durable_body, true)
+                        .sync_durable_review_comment(
+                            repo_cfg,
+                            pr_data,
+                            &durable_body,
+                            true,
+                            None,
+                            Some(owner.as_str()),
+                        )
                         .await
                     {
-                        Ok(()) => in_progress_posted = true,
+                        Ok(comment_id) => in_progress_comment_id = comment_id,
                         Err(err) => tracing::warn!(
                             repo = %repo_cfg.full_name(),
                             pr = pr_data.number,
@@ -489,7 +499,7 @@ impl ReviewEngine {
                 dry_run,
                 options.force || options.rerun_completed,
                 existing_reviews,
-                in_progress_posted,
+                in_progress_comment_id,
             )
             .await;
 
@@ -530,6 +540,15 @@ impl ReviewEngine {
                 Ok(result)
             }
             Err(err) => {
+                if !dry_run {
+                    self.retract_in_progress_comment(
+                        repo_cfg,
+                        pr_data,
+                        &build_durable_failed_comment(pr_data),
+                        in_progress_comment_id,
+                    )
+                    .await;
+                }
                 let duration = started.elapsed().as_secs_f64();
                 let _ = self
                     .db
@@ -549,14 +568,19 @@ impl ReviewEngine {
         repo_cfg: &RepoConfig,
         pr_data: &PullRequest,
         body: &str,
-        in_progress_posted: bool,
+        in_progress_comment_id: Option<u64>,
     ) {
-        if !in_progress_posted {
+        let Some(comment_id) = in_progress_comment_id else {
             return;
-        }
-        if let Err(err) = self
-            .sync_durable_review_comment(repo_cfg, pr_data, body, false)
-            .await
+        };
+        if let Err(err) = comments::update_issue_comment(
+            &self.github,
+            &repo_cfg.owner,
+            &repo_cfg.name,
+            comment_id,
+            body,
+        )
+        .await
         {
             tracing::warn!(
                 repo = %repo_cfg.full_name(),
@@ -573,7 +597,21 @@ impl ReviewEngine {
         pr_data: &PullRequest,
         body: &str,
         create_if_missing: bool,
-    ) -> Result<()> {
+        known_comment_id: Option<u64>,
+        authenticated_user: Option<&str>,
+    ) -> Result<Option<u64>> {
+        if let Some(comment_id) = known_comment_id {
+            comments::update_issue_comment(
+                &self.github,
+                &repo_cfg.owner,
+                &repo_cfg.name,
+                comment_id,
+                body,
+            )
+            .await?;
+            return Ok(Some(comment_id));
+        }
+
         let issue_comments = comments::get_issue_comments(
             &self.github,
             &repo_cfg.owner,
@@ -581,12 +619,13 @@ impl ReviewEngine {
             pr_data.number,
         )
         .await
-        .unwrap_or_default();
+        .context("failed to list issue comments for durable review status")?;
+
         if let Some(existing) = find_durable_review_comment(
             &issue_comments,
             pr_data.number,
             self.config.defaults.bot_name.as_str(),
-            self.authenticated_user.as_deref(),
+            authenticated_user.or(self.authenticated_user.as_deref()),
         ) {
             comments::update_issue_comment(
                 &self.github,
@@ -596,8 +635,9 @@ impl ReviewEngine {
                 body,
             )
             .await?;
+            Ok(Some(existing.id))
         } else if create_if_missing {
-            comments::create_issue_comment(
+            let created = comments::create_issue_comment(
                 &self.github,
                 &repo_cfg.owner,
                 &repo_cfg.name,
@@ -605,8 +645,10 @@ impl ReviewEngine {
                 body,
             )
             .await?;
+            Ok(Some(created.id))
+        } else {
+            Ok(None)
         }
-        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -697,7 +739,7 @@ impl ReviewEngine {
         dry_run: bool,
         force: bool,
         existing_reviews: Vec<PullRequestReview>,
-        in_progress_posted: bool,
+        in_progress_comment_id: Option<u64>,
     ) -> Result<ReviewRunResult> {
         let repo_name = repo_cfg.full_name();
         let dedupe = dedupe_key(
@@ -765,7 +807,7 @@ impl ReviewEngine {
                 repo_cfg,
                 pr_data,
                 &build_durable_skipped_comment(pr_data, "unchanged-diff"),
-                in_progress_posted,
+                in_progress_comment_id,
             )
             .await;
             self.db
@@ -804,7 +846,7 @@ impl ReviewEngine {
                 repo_cfg,
                 pr_data,
                 &build_durable_skipped_comment(pr_data, skip_reason),
-                in_progress_posted,
+                in_progress_comment_id,
             )
             .await;
             self.db
@@ -1373,13 +1415,6 @@ impl ReviewEngine {
                     reply = %raw,
                     "harness reply holds no valid pr-review-json review"
                 );
-                self.retract_in_progress_comment(
-                    repo_cfg,
-                    pr_data,
-                    &build_durable_failed_comment(pr_data),
-                    in_progress_posted,
-                )
-                .await;
                 let start: String = raw
                     .split_whitespace()
                     .collect::<Vec<_>>()
@@ -1392,13 +1427,6 @@ impl ReviewEngine {
                 ));
             }
             ParseOutcome::Empty => {
-                self.retract_in_progress_comment(
-                    repo_cfg,
-                    pr_data,
-                    &build_durable_failed_comment(pr_data),
-                    in_progress_posted,
-                )
-                .await;
                 return Err(anyhow!("harness returned empty output"));
             }
         }
@@ -1516,6 +1544,13 @@ impl ReviewEngine {
                 )
                 .await;
             }
+            self.retract_in_progress_comment(
+                repo_cfg,
+                pr_data,
+                &build_durable_skipped_comment(pr_data, "no-novel-findings"),
+                in_progress_comment_id,
+            )
+            .await;
             self.db
                 .complete_review(
                     &dedupe,
@@ -1559,6 +1594,13 @@ impl ReviewEngine {
                 pr = pr_data.number,
                 "a review of this head is already on GitHub; its findings are not in the ledger"
             );
+            self.retract_in_progress_comment(
+                repo_cfg,
+                pr_data,
+                &build_durable_skipped_comment(pr_data, "already-posted"),
+                in_progress_comment_id,
+            )
+            .await;
             self.db
                 .complete_review(
                     &dedupe,
@@ -1690,7 +1732,14 @@ impl ReviewEngine {
         };
         let create_durable_comment = !findings_visible_to_github;
         if let Err(err) = self
-            .sync_durable_review_comment(repo_cfg, pr_data, &durable_body, create_durable_comment)
+            .sync_durable_review_comment(
+                repo_cfg,
+                pr_data,
+                &durable_body,
+                create_durable_comment,
+                in_progress_comment_id,
+                bot_alias,
+            )
             .await
         {
             tracing::warn!(
@@ -4613,6 +4662,8 @@ fn build_durable_skipped_comment(pr_data: &PullRequest, skip_reason: &str) -> St
         "docs-only" => "the change only touches documentation files",
         "empty-diff" => "the change has no file changes",
         "unchanged-diff" => "the change itself is the same as in the last review",
+        "no-novel-findings" => "there are no new findings since the last review",
+        "already-posted" => "this commit was already reviewed",
         _ => "this change does not need one",
     };
     let body = format!(
@@ -4627,12 +4678,13 @@ fn build_durable_skipped_comment(pr_data: &PullRequest, skip_reason: &str) -> St
     truncate_github_comment_body(&body)
 }
 
-/// The status comment of a review whose harness gave no review. It names no
-/// cause: the reply can hold local paths or error text.
+/// The status comment of a review cycle that failed before a review could be
+/// posted. It names no cause: errors or harness output can hold local paths or
+/// sensitive text.
 fn build_durable_failed_comment(pr_data: &PullRequest) -> String {
     let body = format!(
         "{}\n<!-- pr-reviewer-status:failed pr={} sha={} -->\n\n\
-         The review of commit `{}` failed: the AI tool gave no review. \
+         The review of commit `{}` failed before a review could be posted. \
          A push starts a new review, and a maintainer can run this one again with `@pr-reviewer retry`.\n\n\
          _This comment is updated in place by pr-reviewer._",
         durable_review_marker(pr_data.number),
@@ -4758,7 +4810,11 @@ fn find_durable_review_comment<'a>(
         return Some(comment);
     }
 
-    marked.find(|comment| comment.body.contains("<!-- pr-reviewer-meta"))
+    if authenticated_user.is_none() {
+        return marked.find(|comment| comment.body.contains("<!-- pr-reviewer-meta"));
+    }
+
+    None
 }
 
 fn verdict_label(verdict: ReviewVerdict) -> &'static str {
@@ -5155,6 +5211,25 @@ Ship the archive feature safely.",
             .expect("durable pr-reviewer marker comment");
 
         assert_eq!(found.id, 1);
+    }
+
+    #[test]
+    fn durable_comment_lookup_never_claims_another_users_comment_when_authenticated() {
+        let marker = durable_review_marker(15);
+        let comments = vec![issue_comment(
+            1,
+            "sethpjacobs",
+            &format!(
+                "{marker}\n<!-- pr-reviewer-meta model=claude event=APPROVE posted_inline=0 -->"
+            ),
+        )];
+
+        let found = find_durable_review_comment(&comments, 15, "pr-reviewer", Some("worldofgeese"));
+
+        assert!(
+            found.is_none(),
+            "must not claim another account's durable status comment"
+        );
     }
 
     #[test]
