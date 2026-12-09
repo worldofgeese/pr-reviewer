@@ -71,7 +71,30 @@ pub async fn reply_to_review_comment(
     comment_id: u64,
     body: &str,
 ) -> Result<()> {
+    let body = with_reply_marker(body);
     client
-        .reply_to_review_comment(owner, repo, number, comment_id, body)
+        .reply_to_review_comment(owner, repo, number, comment_id, &body)
         .await
+}
+
+/// `body` ending with the hidden reply marker, added once.
+pub fn with_reply_marker(body: &str) -> String {
+    use crate::review::policy::THREAD_REPLY_MARKER;
+    if body.contains(THREAD_REPLY_MARKER) {
+        return body.to_string();
+    }
+    format!("{}\n\n{THREAD_REPLY_MARKER}", body.trim_end())
+}
+
+#[cfg(test)]
+mod reply_marker_tests {
+    use super::with_reply_marker;
+    use crate::review::policy::THREAD_REPLY_MARKER;
+
+    #[test]
+    fn a_reply_gets_the_marker_once() {
+        let once = with_reply_marker("Fixed in abc.\n");
+        assert_eq!(once, format!("Fixed in abc.\n\n{THREAD_REPLY_MARKER}"));
+        assert_eq!(with_reply_marker(&once), once);
+    }
 }

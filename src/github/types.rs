@@ -122,6 +122,10 @@ pub struct ReviewComment {
     pub original_line: Option<u32>,
     pub user: User,
     pub in_reply_to_id: Option<u64>,
+    /// The review this comment was posted in. A thread reply gets a review of
+    /// its own, with no body.
+    #[serde(default)]
+    pub pull_request_review_id: Option<u64>,
     pub created_at: String,
 }
 

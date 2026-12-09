@@ -954,7 +954,18 @@ impl ReviewEngine {
             .context("cannot identify the bot account, so review cycles cannot be counted")?,
         };
         let bot_alias = Some(bot_alias_owned.as_str());
-        let resolved_threads = if review_comments
+        // A peer's reviews and threads count as this daemon's history, so a
+        // standby continues the peer's review cycles. Dismissals and replies
+        // below still act on the real lists.
+        let (history_reviews, history_comments, history_issue_comments) =
+            crate::peer::history_with_peer_work(
+                &existing_reviews,
+                &review_comments,
+                &issue_comments,
+                &self.config.defaults.peer_logins,
+                &bot_alias_owned,
+            );
+        let resolved_threads = if history_comments
             .iter()
             .any(|comment| login_matches_bot(&comment.user.login, bot_name, bot_alias))
         {
@@ -989,19 +1000,33 @@ impl ReviewEngine {
                 vec![]
             });
         let review_memory = build_review_memory(
-            &existing_reviews,
-            &review_comments,
-            &issue_comments,
+            &history_reviews,
+            &history_comments,
+            &history_issue_comments,
             self.config.defaults.bot_name.as_str(),
             bot_alias,
             pr_data.head.sha.as_str(),
             Some(&changed_files),
             &resolved_threads,
         );
+        let own_review_memory = if self.config.defaults.peer_logins.is_empty() {
+            None
+        } else {
+            Some(build_review_memory(
+                &existing_reviews,
+                &review_comments,
+                &issue_comments,
+                self.config.defaults.bot_name.as_str(),
+                bot_alias,
+                pr_data.head.sha.as_str(),
+                Some(&changed_files),
+                &resolved_threads,
+            ))
+        };
         let prior_reviews_context = build_prior_reviews_context(
-            &existing_reviews,
-            &review_comments,
-            &issue_comments,
+            &history_reviews,
+            &history_comments,
+            &history_issue_comments,
             self.config.defaults.bot_name.as_str(),
             bot_alias,
             pr_data.head.sha.as_str(),
@@ -1013,7 +1038,7 @@ impl ReviewEngine {
         }
 
         let addressed_findings = build_addressed_findings(
-            &review_comments,
+            &history_comments,
             &parsed_diff,
             self.config.defaults.bot_name.as_str(),
             bot_alias,
@@ -1089,7 +1114,7 @@ impl ReviewEngine {
             };
 
         let round = ReviewRound::after_prior_reviews(
-            count_prior_bot_reviews(&existing_reviews, bot_name, bot_alias, &pr_data.head.sha),
+            count_prior_bot_reviews(&history_reviews, bot_name, bot_alias, &pr_data.head.sha),
             policy.max_review_cycles,
         );
         let stack_info = if policy.stack_aware {
@@ -1486,7 +1511,7 @@ impl ReviewEngine {
                     pr_data,
                     &existing_reviews,
                     bot_alias,
-                    &review_memory,
+                    own_review_memory.as_ref().unwrap_or(&review_memory),
                     would_post,
                 )
                 .await;
@@ -1700,7 +1725,7 @@ impl ReviewEngine {
                     pr_data,
                     &existing_reviews,
                     bot_alias,
-                    &review_memory,
+                    own_review_memory.as_ref().unwrap_or(&review_memory),
                     actual_event,
                 )
                 .await;
@@ -4838,6 +4863,7 @@ mod tests {
             original_line: None,
             user: test_user(login),
             in_reply_to_id: in_reply_to,
+            pull_request_review_id: None,
             created_at: format!("2026-03-30T00:{:02}:00Z", id),
         }
     }
@@ -5402,6 +5428,7 @@ Reviewed the archive flow.
                 original_line: None,
                 user: test_user("pr-reviewer"),
                 in_reply_to_id: None,
+                pull_request_review_id: None,
                 created_at: "2026-03-30T00:00:00Z".to_string(),
             },
             ReviewComment {
@@ -5412,6 +5439,7 @@ Reviewed the archive flow.
                 original_line: None,
                 user: test_user("NicholaiVogel"),
                 in_reply_to_id: Some(10),
+                pull_request_review_id: None,
                 created_at: "2026-03-30T00:01:00Z".to_string(),
             },
         ];
@@ -5441,6 +5469,7 @@ Reviewed the archive flow.
             original_line: None,
             user: test_user("pr-reviewer"),
             in_reply_to_id: None,
+            pull_request_review_id: None,
             created_at: "2026-03-30T00:00:00Z".to_string(),
         }];
 
@@ -6015,6 +6044,7 @@ Reviewed the archive flow.
                 original_line: None,
                 user: test_bot_user("BusyBee3333"),
                 in_reply_to_id: None,
+                pull_request_review_id: None,
                 created_at: "2026-03-30T04:16:00Z".to_string(),
             },
             ReviewComment {
@@ -6025,6 +6055,7 @@ Reviewed the archive flow.
                 original_line: None,
                 user: test_user("NicholaiVogel"),
                 in_reply_to_id: Some(1),
+                pull_request_review_id: None,
                 created_at: "2026-03-30T04:17:00Z".to_string(),
             },
         ];
@@ -6090,6 +6121,7 @@ Reviewed the archive flow.
                 original_line: None,
                 user: test_bot_user("BusyBee3333"),
                 in_reply_to_id: Some(1),
+                pull_request_review_id: None,
                 created_at: "2026-03-30T00:02:00Z".to_string(),
             },
         ];
