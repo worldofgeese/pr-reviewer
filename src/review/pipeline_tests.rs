@@ -1843,9 +1843,11 @@ fn peer_review(id: u64, sha: &str, state: &str) -> Value {
     review
 }
 
-fn peer_comment(id: u64, line: u32, body: &str) -> Value {
+/// A comment from the peer's login in review `review_id`'s thread.
+fn peer_comment(id: u64, line: u32, body: &str, review_id: u64) -> Value {
     let mut comment = bot_comment(id, line, body);
     comment["user"]["login"] = json!("peer-user");
+    comment["pull_request_review_id"] = json!(review_id);
     comment
 }
 
@@ -1883,7 +1885,7 @@ async fn a_standby_continues_the_review_cycles_of_its_peer() {
     );
     let mut state = GitHubState::new(pr_json(7, "s2", "feat/fetch", "main"), diff);
     state.reviews = vec![peer_review(100, "s1", "CHANGES_REQUESTED")];
-    state.review_comments = vec![peer_comment(202, 3, CACHE_WARNING)];
+    state.review_comments = vec![peer_comment(202, 3, CACHE_WARNING, 100)];
     let gh = mock_github(state);
     let result = review_round(&config, &db, &gh, 7).await;
     assert_eq!(result.status, "completed");
@@ -1912,6 +1914,58 @@ async fn a_standby_continues_the_review_cycles_of_its_peer() {
     assert!(
         gh.dismissed.lock().unwrap().is_empty(),
         "a daemon dismisses only its own change requests"
+    );
+}
+
+#[tokio::test]
+async fn a_peer_thread_comment_by_hand_is_not_an_earlier_finding() {
+    let run = Run::new("peer-thread-by-hand");
+    let mut config = (*config(&run)).clone();
+    config.defaults.peer_logins = vec!["peer-user".to_string()];
+    let config = Arc::new(config);
+    let db_dir = tempfile::tempdir().unwrap();
+    let db = Database::new(db_dir.path().join("state.db")).await.unwrap();
+    // The model raises the cache problem as a new finding.
+    run.respond(
+        1,
+        review_json(
+            "comment",
+            json!([
+                {"file": "src/fetch.rs", "line": 3, "severity": "warning", "finding_kind": "security",
+                 "body": CACHE_WARNING}
+            ]),
+        ),
+    );
+    let diff = fetch_diff(
+        "@@ -1,4 +1,6 @@",
+        &[
+            " pub fn fetch_all(client: &Client) -> Vec<Page> {",
+            "+    let pages = loop_with_backoff(client);",
+            "+    let cache = Cache::shared(TOKEN_SCOPE_IGNORED);",
+            "     let mut out = Vec::new();",
+            "     out",
+            " }",
+        ],
+    );
+    let mut state = GitHubState::new(pr_json(7, "s2", "feat/fetch", "main"), diff);
+    // The person behind the peer's account left an inline note in a review
+    // they wrote by hand: no pr-reviewer marker anywhere.
+    let mut by_hand = peer_review(100, "s1", "COMMENTED");
+    by_hand["body"] = json!("Some notes.");
+    state.reviews = vec![by_hand];
+    state.review_comments = vec![peer_comment(202, 3, CACHE_WARNING, 100)];
+    let gh = mock_github(state);
+    let result = review_round(&config, &db, &gh, 7).await;
+    assert_eq!(result.status, "completed");
+    assert!(run
+        .prompt(1)
+        .contains("This is the first review of this PR. Make it complete"));
+    let posted = gh.posted_reviews.lock().unwrap().clone();
+    let comments = posted[0]["comments"].as_array().unwrap();
+    assert_eq!(
+        comments.len(),
+        1,
+        "a person's note does not stand in for the bot's finding: {comments:?}"
     );
 }
 

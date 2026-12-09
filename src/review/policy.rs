@@ -17,6 +17,11 @@ use crate::review::parser::{CommentSeverity, FindingKind, ReviewComment, ReviewV
 /// it posts under a personal account that humans also review with.
 pub const REVIEW_METADATA_MARKER: &str = "- Reviewer: [pr-reviewer](";
 
+/// Hidden line at the end of every thread reply the bot posts. A peer reads a
+/// reply as the bot's only when it carries this, so a person who replies from
+/// the bot's account stays a person.
+pub const THREAD_REPLY_MARKER: &str = "<!-- pr-reviewer-reply -->";
+
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub enum RoundMode {
     /// Post every finding inline. Review cycle 1, or every review cycle when there is no limit.

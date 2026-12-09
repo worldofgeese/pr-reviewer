@@ -4849,6 +4849,7 @@ mod tests {
             original_line: None,
             user: test_user(login),
             in_reply_to_id: in_reply_to,
+            pull_request_review_id: None,
             created_at: format!("2026-03-30T00:{:02}:00Z", id),
         }
     }
@@ -5413,6 +5414,7 @@ Reviewed the archive flow.
                 original_line: None,
                 user: test_user("pr-reviewer"),
                 in_reply_to_id: None,
+                pull_request_review_id: None,
                 created_at: "2026-03-30T00:00:00Z".to_string(),
             },
             ReviewComment {
@@ -5423,6 +5425,7 @@ Reviewed the archive flow.
                 original_line: None,
                 user: test_user("NicholaiVogel"),
                 in_reply_to_id: Some(10),
+                pull_request_review_id: None,
                 created_at: "2026-03-30T00:01:00Z".to_string(),
             },
         ];
@@ -5452,6 +5455,7 @@ Reviewed the archive flow.
             original_line: None,
             user: test_user("pr-reviewer"),
             in_reply_to_id: None,
+            pull_request_review_id: None,
             created_at: "2026-03-30T00:00:00Z".to_string(),
         }];
 
@@ -6026,6 +6030,7 @@ Reviewed the archive flow.
                 original_line: None,
                 user: test_bot_user("BusyBee3333"),
                 in_reply_to_id: None,
+                pull_request_review_id: None,
                 created_at: "2026-03-30T04:16:00Z".to_string(),
             },
             ReviewComment {
@@ -6036,6 +6041,7 @@ Reviewed the archive flow.
                 original_line: None,
                 user: test_user("NicholaiVogel"),
                 in_reply_to_id: Some(1),
+                pull_request_review_id: None,
                 created_at: "2026-03-30T04:17:00Z".to_string(),
             },
         ];
@@ -6101,6 +6107,7 @@ Reviewed the archive flow.
                 original_line: None,
                 user: test_bot_user("BusyBee3333"),
                 in_reply_to_id: Some(1),
+                pull_request_review_id: None,
                 created_at: "2026-03-30T00:02:00Z".to_string(),
             },
         ];

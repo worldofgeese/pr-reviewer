@@ -8,7 +8,7 @@
 use chrono::{DateTime, Utc};
 
 use crate::github::types::{IssueComment, PullRequestReview, ReviewComment};
-use crate::review::policy::REVIEW_METADATA_MARKER;
+use crate::review::policy::{REVIEW_METADATA_MARKER, THREAD_REPLY_MARKER};
 
 /// What a peer already did for one head commit of a PR.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -153,10 +153,13 @@ pub fn peer_thread_owner<'a>(
 /// as `bot_login`. A standby then continues the peer's review cycles, sees the
 /// peer's findings as earlier findings, and does not raise them again.
 ///
-/// A peer's review and conversation comment count only with a pr-reviewer
-/// marker, so a person who uses the peer's account by hand stays a person.
-/// Every review-thread comment of a peer's login counts, as in
-/// [`peer_thread_owner`].
+/// A peer's work counts only when it carries a pr-reviewer marker, so a person
+/// who uses the peer's account by hand stays a person: a review or
+/// conversation comment by its own marker, a thread's first comment by the
+/// marker of the review it was posted in, and a thread reply by
+/// [`THREAD_REPLY_MARKER`]. Replies posted before that marker existed do not
+/// count. (Who answers a mention is decided apart from this, by
+/// [`peer_thread_owner`].)
 ///
 /// Use the result only to read history. Act on the real lists: a daemon
 /// dismisses, resolves and answers only its own work.
@@ -176,17 +179,31 @@ pub fn history_with_peer_work(
             *login = bot_login.to_string();
         }
     };
-    let mut reviews = reviews.to_vec();
-    for review in &mut reviews {
-        let marked = review
+    let marked_review = |review: &PullRequestReview| {
+        review
             .body
             .as_deref()
-            .is_some_and(|body| body.contains(REVIEW_METADATA_MARKER));
+            .is_some_and(|body| body.contains(REVIEW_METADATA_MARKER))
+    };
+    let marked_peer_reviews: Vec<u64> = reviews
+        .iter()
+        .filter(|review| is_peer(&review.user.login, peers) && marked_review(review))
+        .map(|review| review.id)
+        .collect();
+    let mut reviews = reviews.to_vec();
+    for review in &mut reviews {
+        let marked = marked_review(review);
         as_bot(&mut review.user.login, marked);
     }
     let mut review_comments = review_comments.to_vec();
     for comment in &mut review_comments {
-        as_bot(&mut comment.user.login, true);
+        let marked = match comment.in_reply_to_id {
+            None => comment
+                .pull_request_review_id
+                .is_some_and(|id| marked_peer_reviews.contains(&id)),
+            Some(_) => comment.body.contains(THREAD_REPLY_MARKER),
+        };
+        as_bot(&mut comment.user.login, marked);
     }
     let mut issue_comments = issue_comments.to_vec();
     for comment in &mut issue_comments {
@@ -397,6 +414,7 @@ mod tests {
             original_line: None,
             user: user(login),
             in_reply_to_id: parent,
+            pull_request_review_id: None,
             created_at: "t".to_string(),
         }
     }
@@ -418,5 +436,65 @@ mod tests {
             review_comment(2, "tao", Some(1)),
         ];
         assert_eq!(peer_thread_owner(&comments, &peers(), 2), None);
+    }
+
+    fn thread_comment(
+        id: u64,
+        parent: Option<u64>,
+        review: Option<u64>,
+        body: &str,
+    ) -> ReviewComment {
+        ReviewComment {
+            body: body.to_string(),
+            pull_request_review_id: review,
+            ..review_comment(id, "tao", parent)
+        }
+    }
+
+    fn history_logins(reviews: &[PullRequestReview], comments: &[ReviewComment]) -> Vec<String> {
+        let (_, comments, _) = history_with_peer_work(reviews, comments, &[], &peers(), "me");
+        comments.into_iter().map(|c| c.user.login).collect()
+    }
+
+    #[test]
+    fn a_peer_thread_counts_only_under_a_marked_review_or_with_the_reply_marker() {
+        let mut by_hand = review("tao", SHA, "Looks fine");
+        by_hand.id = 20;
+        let marked = review("tao", SHA, &metadata()); // id 1
+        let reviews = [marked, by_hand];
+        let comments = [
+            thread_comment(1, None, Some(1), "finding"),
+            thread_comment(
+                2,
+                Some(1),
+                Some(30),
+                &format!("fixed, thanks\n\n{THREAD_REPLY_MARKER}"),
+            ),
+            thread_comment(3, Some(1), Some(31), "this is intentional"),
+            thread_comment(4, None, Some(20), "a note by hand"),
+            thread_comment(5, None, None, "no review id"),
+        ];
+        assert_eq!(
+            history_logins(&reviews, &comments),
+            ["me", "me", "tao", "tao", "tao"]
+        );
+    }
+
+    #[test]
+    fn a_marked_thread_from_a_non_peer_stays_its_author() {
+        let mut other = review("someone", SHA, &metadata());
+        other.id = 9;
+        let comment = ReviewComment {
+            user: user("someone"),
+            ..thread_comment(1, None, Some(9), "finding")
+        };
+        let reply = ReviewComment {
+            user: user("someone"),
+            ..thread_comment(2, Some(1), None, THREAD_REPLY_MARKER)
+        };
+        assert_eq!(
+            history_logins(&[other], &[comment, reply]),
+            ["someone", "someone"]
+        );
     }
 }
