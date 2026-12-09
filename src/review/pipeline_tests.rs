@@ -164,6 +164,10 @@ struct GitHubState {
     diff: String,
     reviews: Vec<Value>,
     review_comments: Vec<Value>,
+    /// Issue comments already on the PR before the review cycle starts.
+    issue_comments: Vec<Value>,
+    /// Fail `GET .../issues/{n}/comments` once at least one comment has been posted.
+    fail_issue_comments_get_after_post: bool,
     /// (base sha, head sha, diff) for the incremental compare.
     compare: Option<(String, String, String)>,
     /// Open PRs by head branch, for stack lookups.
@@ -190,6 +194,8 @@ impl GitHubState {
             diff,
             reviews: vec![],
             review_comments: vec![],
+            issue_comments: vec![],
+            fail_issue_comments_get_after_post: false,
             compare: None,
             heads: vec![],
             list_reviews_status: 200,
@@ -275,47 +281,82 @@ fn mock_github(state: GitHubState) -> MockGitHub {
             .respond_with(json_encoded(Value::Array(state.review_comments.clone()))),
     );
     // The PR's issue comments, as GitHub keeps them: a create adds one, an
-    // update rewrites it. Comment ids count from 1.
-    let issue_comments: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    // update rewrites it. Comment ids count from 1 (or after seeded comments).
+    let issue_comments: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(state.issue_comments.clone()));
+    let posted_issue_comment = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let issue_comments_path = format!("/repos/o/r/issues/{number}/comments");
     let listed = issue_comments.clone();
+    let fail_after_post = state.fail_issue_comments_get_after_post;
+    let did_post = posted_issue_comment.clone();
     server.expect(
         Expectation::matching(request::method_path("GET", issue_comments_path.clone()))
             .times(..)
-            .respond_with(move || json_encoded(Value::Array(listed.lock().unwrap().clone()))),
+            .respond_with(move || {
+                if fail_after_post && did_post.load(std::sync::atomic::Ordering::SeqCst) {
+                    status_code(500).body("transient error".to_string())
+                } else {
+                    json_encoded(Value::Array(listed.lock().unwrap().clone()))
+                }
+            }),
     );
     let created = issue_comments.clone();
     let created_back = issue_comments.clone();
+    let mark_posted = posted_issue_comment.clone();
     server.expect(
         Expectation::matching(all_of![
             request::method_path("POST", issue_comments_path),
             request::body(json_decoded(move |body: &Value| {
                 let mut comments = created.lock().unwrap();
-                let id = comments.len() as u64 + 1;
+                let id = comments
+                    .iter()
+                    .filter_map(|c| c["id"].as_u64())
+                    .max()
+                    .unwrap_or(0)
+                    + 1;
                 comments.push(json!({
                     "id": id, "body": body["body"],
                     "user": {"login": "bot-user", "type": "User"},
                     "created_at": "2026-10-16T10:00:00Z"
                 }));
+                mark_posted.store(true, std::sync::atomic::Ordering::SeqCst);
                 true
             })),
         ])
         .times(..)
         .respond_with(move || json_encoded(created_back.lock().unwrap().last().cloned())),
     );
-    let updated = issue_comments.clone();
-    let updated_back = issue_comments.clone();
-    server.expect(
-        Expectation::matching(all_of![
-            request::method_path("PATCH", "/repos/o/r/issues/comments/1"),
-            request::body(json_decoded(move |body: &Value| {
-                updated.lock().unwrap()[0]["body"] = body["body"].clone();
-                true
-            })),
-        ])
-        .times(..)
-        .respond_with(move || json_encoded(updated_back.lock().unwrap()[0].clone())),
-    );
+    for comment_id in 1..=5_u64 {
+        let updated = issue_comments.clone();
+        let updated_back = issue_comments.clone();
+        server.expect(
+            Expectation::matching(all_of![
+                request::method_path("PATCH", format!("/repos/o/r/issues/comments/{comment_id}")),
+                request::body(json_decoded(move |body: &Value| {
+                    if let Some(slot) = updated
+                        .lock()
+                        .unwrap()
+                        .iter_mut()
+                        .find(|c| c["id"].as_u64() == Some(comment_id))
+                    {
+                        slot["body"] = body["body"].clone();
+                        true
+                    } else {
+                        false
+                    }
+                })),
+            ])
+            .times(..)
+            .respond_with(move || {
+                let found = updated_back
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .find(|c| c["id"].as_u64() == Some(comment_id))
+                    .cloned();
+                json_encoded(found)
+            }),
+        );
+    }
     let threads: Vec<Value> = state
         .review_comments
         .iter()
@@ -533,21 +574,10 @@ async fn review_lifecycle_caps_rounds_skips_rebases_and_escalates_critical_findi
             ]),
         ),
     );
-    let gh = mock_github(GitHubState {
-        pr: pr_json(7, "s1", "feat/fetch", "main"),
-        diff: diff1,
-        reviews: vec![],
-        review_comments: vec![],
-        compare: None,
-        heads: vec![],
-        list_reviews_status: 200,
-        post_review_status: 200,
-        commit_status_status: 201,
-        resolved: vec![],
-        diff_status: 200,
-        claims: vec![],
-        rival_claim: None,
-    });
+    let gh = mock_github(GitHubState::new(
+        pr_json(7, "s1", "feat/fetch", "main"),
+        diff1,
+    ));
     let result = review_round(&config, &db, &gh, 7).await;
     assert_eq!(result.status, "completed");
     {
@@ -591,19 +621,10 @@ async fn review_lifecycle_caps_rounds_skips_rebases_and_escalates_critical_findi
         bot_comment(202, 3, CACHE_WARNING),
     ];
     let gh = mock_github(GitHubState {
-        pr: pr_json(7, "s2", "feat/fetch", "main"),
-        diff: diff2.clone(),
         reviews: vec![bot_review(100, "s1", "CHANGES_REQUESTED")],
         review_comments: round1_comments.clone(),
         compare: Some(("s1".into(), "s2".into(), diff2.clone())),
-        heads: vec![],
-        list_reviews_status: 200,
-        post_review_status: 200,
-        commit_status_status: 201,
-        resolved: vec![],
-        diff_status: 200,
-        claims: vec![],
-        rival_claim: None,
+        ..GitHubState::new(pr_json(7, "s2", "feat/fetch", "main"), diff2.clone())
     });
     let result = review_round(&config, &db, &gh, 7).await;
     assert_eq!(result.status, "completed");
@@ -654,22 +675,12 @@ async fn review_lifecycle_caps_rounds_skips_rebases_and_escalates_critical_findi
         comments
     };
     let gh = mock_github(GitHubState {
-        pr: pr_json(7, "s3", "feat/fetch", "main"),
-        diff: diff3,
         reviews: vec![
             bot_review(100, "s1", "DISMISSED"),
             bot_review(101, "s2", "COMMENTED"),
         ],
         review_comments: round2_comments.clone(),
-        compare: None,
-        heads: vec![],
-        list_reviews_status: 200,
-        post_review_status: 200,
-        commit_status_status: 201,
-        resolved: vec![],
-        diff_status: 200,
-        claims: vec![],
-        rival_claim: None,
+        ..GitHubState::new(pr_json(7, "s3", "feat/fetch", "main"), diff3)
     });
     let result = review_round(&config, &db, &gh, 7).await;
     assert_eq!(result.status, "skipped:unchanged-diff");
@@ -709,22 +720,13 @@ async fn review_lifecycle_caps_rounds_skips_rebases_and_escalates_critical_findi
         ),
     );
     let gh = mock_github(GitHubState {
-        pr: pr_json(7, "s4", "feat/fetch", "main"),
-        diff: diff4.clone(),
         reviews: vec![
             bot_review(100, "s1", "DISMISSED"),
             bot_review(101, "s2", "COMMENTED"),
         ],
         review_comments: round2_comments,
-        compare: Some(("s3".into(), "s4".into(), diff4)),
-        heads: vec![],
-        list_reviews_status: 200,
-        post_review_status: 200,
-        commit_status_status: 201,
-        resolved: vec![],
-        diff_status: 200,
-        claims: vec![],
-        rival_claim: None,
+        compare: Some(("s3".into(), "s4".into(), diff4.clone())),
+        ..GitHubState::new(pr_json(7, "s4", "feat/fetch", "main"), diff4)
     });
     let result = review_round(&config, &db, &gh, 7).await;
     assert_eq!(result.status, "completed");
@@ -803,22 +805,11 @@ async fn stacked_child_does_not_repeat_its_parents_findings() {
         ),
     );
     let gh = mock_github(GitHubState {
-        pr: pr_json(8, "c1", "feat/pages", "feat/fetch"),
-        diff: child_diff,
-        reviews: vec![],
-        review_comments: vec![],
-        compare: None,
         heads: vec![(
             "feat/fetch".to_string(),
             pr_json(7, "p1", "feat/fetch", "main"),
         )],
-        list_reviews_status: 200,
-        post_review_status: 200,
-        commit_status_status: 201,
-        resolved: vec![],
-        diff_status: 200,
-        claims: vec![],
-        rival_claim: None,
+        ..GitHubState::new(pr_json(8, "c1", "feat/pages", "feat/fetch"), child_diff)
     });
     let result = review_round(&config, &db, &gh, 8).await;
     assert_eq!(result.status, "completed");
@@ -2071,5 +2062,191 @@ async fn a_peers_open_thread_does_not_block_dismissing_this_daemons_change_reque
         *gh3.dismissed.lock().unwrap(),
         vec!["/repos/o/r/pulls/7/reviews/101/dismissals".to_string()],
         "this daemon dismisses its own stale change request and leaves the peer review alone"
+    );
+}
+
+#[tokio::test]
+async fn a_review_does_not_overwrite_another_accounts_durable_status_comment() {
+    let run = Run::new("no-cross-account-comment-hijack");
+    let config = config(&run);
+    let db_dir = tempfile::tempdir().unwrap();
+    let db = Database::new(db_dir.path().join("state.db")).await.unwrap();
+    run.respond(1, review_json("comment", json!([])));
+
+    let other_body = concat!(
+        "<!-- pr-reviewer-review pr=7 -->\n",
+        "<!-- pr-reviewer-verdict:approve pr=7 sha=old -->\n\n",
+        "Completed review of `old`.\n\n",
+        "<!-- pr-reviewer-meta model=claude event=APPROVE posted_inline=0 -->",
+    );
+    let mut state = GitHubState::new(
+        pr_json(7, "s2", "feat/fetch", "main"),
+        simple_diff("retry_slowly();"),
+    );
+    state.issue_comments = vec![json!({
+        "id": 1,
+        "body": other_body,
+        "user": {"login": "sethpjacobs", "type": "User"},
+        "created_at": "2026-10-16T09:00:00Z"
+    })];
+    let gh = mock_github(state);
+
+    let result = review_round(&config, &db, &gh, 7).await;
+    assert_eq!(result.status, "completed");
+
+    let comments = gh.issue_comments.lock().unwrap().clone();
+    assert_eq!(
+        comments.len(),
+        2,
+        "bot must create its own durable comment instead of overwriting sethpjacobs's: {comments:?}"
+    );
+    assert_eq!(comments[0]["user"]["login"], "sethpjacobs");
+    assert_eq!(
+        comments[0]["body"].as_str().unwrap(),
+        other_body,
+        "sethpjacobs's durable status comment must remain untouched"
+    );
+    assert_eq!(comments[1]["user"]["login"], "bot-user");
+    let bot_body = comments[1]["body"].as_str().unwrap();
+    assert!(
+        !bot_body.contains("pr-reviewer-status:in-progress"),
+        "bot's own durable comment must be updated to completed: {bot_body}"
+    );
+    assert!(
+        bot_body.contains("<!-- pr-reviewer-meta "),
+        "bot's own durable comment must carry completion metadata: {bot_body}"
+    );
+}
+
+#[tokio::test]
+async fn a_peer_prior_review_skips_the_first_touch_in_progress_comment() {
+    let run = Run::new("peer-prior-review-no-in-progress");
+    let mut config = (*config(&run)).clone();
+    config.defaults.peer_logins = vec!["peer-user".to_string()];
+    let config = Arc::new(config);
+    let db_dir = tempfile::tempdir().unwrap();
+    let db = Database::new(db_dir.path().join("state.db")).await.unwrap();
+    run.respond(
+        1,
+        review_json(
+            "comment",
+            json!([
+                {"file": "src/fetch.rs", "line": 2, "body": NITPICK, "severity": "nitpick",
+                 "finding_kind": "correctness"}
+            ]),
+        ),
+    );
+
+    let mut state = GitHubState::new(
+        pr_json(7, "s2", "feat/fetch", "main"),
+        simple_diff("retry_slowly();"),
+    );
+    state.reviews = vec![peer_review(100, "s1", "COMMENTED")];
+    let gh = mock_github(state);
+
+    let result = review_round(&config, &db, &gh, 7).await;
+    assert_eq!(result.status, "completed");
+
+    let comments = gh.issue_comments.lock().unwrap().clone();
+    assert!(
+        comments.is_empty(),
+        "a peer's prior review cycle must suppress the first-touch in-progress comment: {comments:?}"
+    );
+}
+
+#[tokio::test]
+async fn an_unmarked_peer_review_does_not_suppress_the_first_touch_status_comment() {
+    let run = Run::new("unmarked-peer-review-keeps-in-progress");
+    let mut config = (*config(&run)).clone();
+    config.defaults.peer_logins = vec!["peer-user".to_string()];
+    let config = Arc::new(config);
+    let db_dir = tempfile::tempdir().unwrap();
+    let db = Database::new(db_dir.path().join("state.db")).await.unwrap();
+    run.respond(1, review_json("comment", json!([])));
+
+    let mut human_review_from_peer_login = peer_review(100, "s1", "COMMENTED");
+    human_review_from_peer_login["body"] = json!("Looks good to me!");
+
+    let mut state = GitHubState::new(
+        pr_json(7, "s2", "feat/fetch", "main"),
+        simple_diff("retry_slowly();"),
+    );
+    state.reviews = vec![human_review_from_peer_login];
+    let gh = mock_github(state);
+
+    let result = review_round(&config, &db, &gh, 7).await;
+    assert_eq!(result.status, "completed");
+
+    let comments = gh.issue_comments.lock().unwrap().clone();
+    assert_eq!(
+        comments.len(),
+        1,
+        "an unmarked human review from a peer login must not suppress the first-touch durable status comment: {comments:?}"
+    );
+    let body = comments[0]["body"].as_str().unwrap();
+    assert!(
+        body.contains("<!-- pr-reviewer-meta "),
+        "durable status comment should have been created and updated to completed: {body}"
+    );
+}
+
+#[tokio::test]
+async fn a_failed_review_cycle_retracts_the_in_progress_comment() {
+    let run = Run::new("failed-review-retracts-in-progress");
+    let config = config(&run);
+    let db_dir = tempfile::tempdir().unwrap();
+    let db = Database::new(db_dir.path().join("state.db")).await.unwrap();
+
+    let mut state = GitHubState::new(
+        pr_json(7, "s1", "feat/fetch", "main"),
+        simple_diff("retry_slowly();"),
+    );
+    state.diff_status = 500;
+    let gh = mock_github(state);
+
+    let result = try_review_round(&config, &db, &gh, 7).await;
+    assert!(result.is_err());
+
+    let comments = gh.issue_comments.lock().unwrap().clone();
+    assert_eq!(comments.len(), 1, "{comments:?}");
+    let body = comments[0]["body"].as_str().unwrap();
+    assert!(
+        body.contains("<!-- pr-reviewer-status:failed pr=7 sha=s1 -->"),
+        "expected failed status comment, got: {body}"
+    );
+    assert!(
+        !body.contains("pr-reviewer-status:in-progress"),
+        "in-progress comment must not be stranded after a failed review cycle: {body}"
+    );
+}
+
+#[tokio::test]
+async fn durable_comment_update_uses_known_id_when_listing_comments_fails() {
+    let run = Run::new("known-id-survives-get-500");
+    let config = config(&run);
+    let db_dir = tempfile::tempdir().unwrap();
+    let db = Database::new(db_dir.path().join("state.db")).await.unwrap();
+    run.respond(1, review_json("comment", json!([])));
+
+    let mut state = GitHubState::new(
+        pr_json(7, "s1", "feat/fetch", "main"),
+        simple_diff("retry_slowly();"),
+    );
+    state.fail_issue_comments_get_after_post = true;
+    let gh = mock_github(state);
+
+    let result = review_round(&config, &db, &gh, 7).await;
+    assert_eq!(result.status, "completed");
+
+    let comments = gh.issue_comments.lock().unwrap().clone();
+    assert_eq!(comments.len(), 1, "{comments:?}");
+    let body = comments[0]["body"].as_str().unwrap();
+    assert!(
+        !body.contains("pr-reviewer-status:in-progress"),
+        "known comment id should update directly without re-listing comments: {body}"
+    );
+    assert!(
+        body.contains("<!-- pr-reviewer-meta "),
+        "durable comment must be updated to completed: {body}"
     );
 }
