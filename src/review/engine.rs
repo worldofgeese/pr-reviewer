@@ -1009,6 +1009,20 @@ impl ReviewEngine {
             Some(&changed_files),
             &resolved_threads,
         );
+        let own_review_memory = if self.config.defaults.peer_logins.is_empty() {
+            None
+        } else {
+            Some(build_review_memory(
+                &existing_reviews,
+                &review_comments,
+                &issue_comments,
+                self.config.defaults.bot_name.as_str(),
+                bot_alias,
+                pr_data.head.sha.as_str(),
+                Some(&changed_files),
+                &resolved_threads,
+            ))
+        };
         let prior_reviews_context = build_prior_reviews_context(
             &history_reviews,
             &history_comments,
@@ -1497,7 +1511,7 @@ impl ReviewEngine {
                     pr_data,
                     &existing_reviews,
                     bot_alias,
-                    &review_memory,
+                    own_review_memory.as_ref().unwrap_or(&review_memory),
                     would_post,
                 )
                 .await;
@@ -1711,7 +1725,7 @@ impl ReviewEngine {
                     pr_data,
                     &existing_reviews,
                     bot_alias,
-                    &review_memory,
+                    own_review_memory.as_ref().unwrap_or(&review_memory),
                     actual_event,
                 )
                 .await;

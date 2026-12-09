@@ -1993,3 +1993,83 @@ async fn a_peer_review_without_the_marker_is_not_a_review_cycle() {
         .prompt(1)
         .contains("This is the first review of this PR. Make it complete"));
 }
+
+#[tokio::test]
+async fn a_peers_open_thread_does_not_block_dismissing_this_daemons_change_request() {
+    let run = Run::new("peer-open-thread-dismiss");
+    let mut config = (*config(&run)).clone();
+    config.defaults.peer_logins = vec!["peer-bot".to_string()];
+    let config = Arc::new(config);
+    let db_dir = tempfile::tempdir().unwrap();
+    let db = Database::new(db_dir.path().join("state.db")).await.unwrap();
+
+    // Helper for a peer review/comment under "peer-bot".
+    let mut peer_rev = peer_review(100, "s1", "COMMENTED");
+    peer_rev["user"]["login"] = json!("peer-bot");
+    let mut peer_thread = peer_comment(201, 3, CACHE_WARNING, 100);
+    peer_thread["user"]["login"] = json!("peer-bot");
+
+    // Review cycle 2 (run by this daemon): peer already posted a marked
+    // COMMENT review with an open non-blocking thread (not in this daemon's
+    // ledger). This daemon finds a blocking finding and posts REQUEST_CHANGES.
+    let diff2 = fetch_diff(
+        "@@ -1,4 +1,6 @@",
+        &[
+            " pub fn fetch_all(client: &Client) -> Vec<Page> {",
+            "+    let pages = loop_without_sleep(client);",
+            "+    let cache = Cache::shared(TOKEN_SCOPE_IGNORED);",
+            "     let mut out = Vec::new();",
+            "     out",
+            " }",
+        ],
+    );
+    run.respond(
+        1,
+        review_json(
+            "request_changes",
+            json!([
+                {"file": "src/fetch.rs", "line": 2, "body": BLOCKER, "severity": "blocking",
+                 "finding_kind": "correctness", "evidence_note": "Line 2 calls loop_without_sleep."}
+            ]),
+        ),
+    );
+    let mut state2 = GitHubState::new(pr_json(7, "s2", "feat/fetch", "main"), diff2);
+    state2.reviews = vec![peer_rev.clone()];
+    state2.review_comments = vec![peer_thread.clone()];
+    let gh2 = mock_github(state2);
+    let result2 = review_round(&config, &db, &gh2, 7).await;
+    assert_eq!(result2.status, "completed");
+    {
+        let posted = gh2.posted_reviews.lock().unwrap();
+        assert_eq!(posted.len(), 1);
+        assert_eq!(posted[0]["event"], "REQUEST_CHANGES");
+    }
+
+    // Review cycle 3 (new head fixing this daemon's blocking finding; peer's
+    // non-blocking thread is still open): this daemon finds no blocking
+    // findings and must dismiss its own stale REQUEST_CHANGES review without
+    // dismissing the peer's review.
+    let diff3 = fetch_diff(
+        "@@ -1,4 +1,6 @@",
+        &[
+            " pub fn fetch_all(client: &Client) -> Vec<Page> {",
+            "+    let pages = loop_with_backoff(client);",
+            "+    let cache = Cache::shared(TOKEN_SCOPE_IGNORED);",
+            "     let mut out = Vec::new();",
+            "     out",
+            " }",
+        ],
+    );
+    run.respond(2, review_json("comment", json!([])));
+    let mut state3 = GitHubState::new(pr_json(7, "s3", "feat/fetch", "main"), diff3);
+    state3.reviews = vec![peer_rev, bot_review(101, "s2", "CHANGES_REQUESTED")];
+    state3.review_comments = vec![peer_thread, bot_comment(202, 2, BLOCKER)];
+    let gh3 = mock_github(state3);
+    let result3 = review_round(&config, &db, &gh3, 7).await;
+    assert_eq!(result3.status, "completed");
+    assert_eq!(
+        *gh3.dismissed.lock().unwrap(),
+        vec!["/repos/o/r/pulls/7/reviews/101/dismissals".to_string()],
+        "this daemon dismisses its own stale change request and leaves the peer review alone"
+    );
+}

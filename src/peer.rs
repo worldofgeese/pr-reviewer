@@ -207,7 +207,7 @@ pub fn history_with_peer_work(
     }
     let mut issue_comments = issue_comments.to_vec();
     for comment in &mut issue_comments {
-        let marked = comment.body.contains("<!-- pr-reviewer");
+        let marked = comment.body.contains("<!-- pr-reviewer-");
         as_bot(&mut comment.user.login, marked);
     }
     (reviews, review_comments, issue_comments)
@@ -496,5 +496,22 @@ mod tests {
             history_logins(&[other], &[comment, reply]),
             ["someone", "someone"]
         );
+    }
+
+    #[test]
+    fn peer_issue_comment_relabel_requires_trailing_hyphen_marker() {
+        let issue_comments = [
+            comment(1, "tao", "<!-- pr-reviewer-review pr=1 -->\nSummary", "t"),
+            comment(2, "tao", "<!-- pr-reviewer note -->\nHuman note", "t"),
+            comment(
+                3,
+                "someone",
+                "<!-- pr-reviewer-review pr=1 -->\nNot a peer",
+                "t",
+            ),
+        ];
+        let (_, _, relabelled) = history_with_peer_work(&[], &[], &issue_comments, &peers(), "me");
+        let logins: Vec<&str> = relabelled.iter().map(|c| c.user.login.as_str()).collect();
+        assert_eq!(logins, ["me", "tao", "someone"]);
     }
 }
